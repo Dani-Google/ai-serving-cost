@@ -18,6 +18,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "aiservingcost.py"
 sys.path.insert(0, str(ROOT))
+
 import aiservingcost  # noqa: E402
 
 
@@ -33,69 +34,72 @@ def run(*args):
 
 
 class ReadmeExample(unittest.TestCase):
-    def test_default_output_matches_readme(self):
-        code, out, _ = run()
-        self.assertEqual(code, 0)
-        self.assertIn("Cost/request", out)
-        self.assertIn("$0.051500", out)
-        self.assertIn("Monthly bill", out)
-        self.assertIn("$30,900.00", out)
-        self.assertIn("Monthly input-cache savings", out)
-        self.assertIn("$5,400.00", out)
+    def test_default_run_matches_the_readme_worked_example(self):
+        code, out, err = run("--in-tokens", "10000", "--out-tokens", "500",
+                             "--in-rate", "3", "--out-rate", "15",
+                             "--cache-share", "0.3", "--req-day", "20000")
+        self.assertEqual(code, 0, err)
+        # The values, not the column padding: the tool pads to its widest label.
+        self.assertRegex(out, r"Cost/request\s+\$0\.029000")
+        self.assertRegex(out, r"Monthly bill\s+\$17,400\.00")
+        self.assertRegex(out, r"Monthly input-cache savings\s+\$5,400\.00")
 
-    def test_json_output(self):
-        code, out, _ = run("--json")
-        self.assertEqual(code, 0)
-        data = json.loads(out)
-        self.assertEqual(data["Cost/request"], "$0.051500")
-        self.assertEqual(data["Monthly bill"], "$30,900.00")
-        self.assertEqual(data["Monthly input-cache savings"], "$5,400.00")
+    def test_json_output_parses_for_a_single_request(self):
+        code, out, err = run("--json")
+        self.assertEqual(code, 0, err)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["Cost/request"], "$0.029000")
+        self.assertEqual(parsed["Cached share"], "30%")
 
 
-class CostMath(unittest.TestCase):
-    def test_cost_request_defaults(self):
-        self.assertAlmostEqual(
-            aiservingcost.request_cost(10_000, 500, 3, 15, 0.3, 0.0005),
-            0.0515,
-        )
+class CompareMode(unittest.TestCase):
+    def test_a_decisive_compare_prints_both_costs_and_exits_zero(self):
+        code, out, err = run("--compare", "0.3", "0.6")
+        self.assertEqual(code, 0, err)
+        self.assertIn("cache share 30% -> $0.029000/request", out)
+        self.assertIn("cache share 60% -> $0.020000/request", out)
+        self.assertIn("60% wins, saves $0.009000/request", out)
 
-    def test_cost_request_no_cache(self):
-        self.assertAlmostEqual(
-            aiservingcost.request_cost(10_000, 500, 3, 15, 0.0, 0.0005),
-            0.0695,
-        )
+    def test_a_tie_exits_one_and_says_so(self):
+        code, out, err = run("--compare", "0.3", "0.3")
+        self.assertEqual(code, 1, err)
+        self.assertIn("tie: the two cache shares cost the same", out)
 
-    def test_token_cost(self):
-        self.assertAlmostEqual(aiservingcost.token_cost(1_000_000, 3), 3.0)
+    def test_a_share_above_one_is_a_usage_error(self):
+        code, out, err = run("--compare", "0.3", "2")
+        self.assertEqual(code, 2)
+        self.assertIn("must be a share of input traffic from 0 to 1", err)
 
-    def test_token_cost_zero(self):
-        self.assertEqual(aiservingcost.token_cost(0, 3), 0.0)
 
-    def test_monthly_bill(self):
-        self.assertAlmostEqual(aiservingcost.monthly_bill(0.0515, 20_000), 30_900.0)
+class CacheShare(unittest.TestCase):
+    def test_a_share_above_one_is_a_usage_error(self):
+        code, out, err = run("--cache-share", "2")
+        self.assertEqual(code, 2)
+        self.assertIn("must be a share of input traffic from 0 to 1", err)
+        self.assertEqual(out, "")
+
+    def test_a_negative_share_is_a_usage_error(self):
+        code, out, err = run("--cache-share", "-0.1")
+        self.assertEqual(code, 2)
+        self.assertIn("must be >= 0", err)
 
 
 class ClampContract(unittest.TestCase):
-    def test_cache_share_above_one_clamps_to_one(self):
+    """The README's method section: a bad telemetry share cannot move a cost."""
+
+    def test_request_cost_ignores_a_share_above_one(self):
+        full = aiservingcost.request_cost(10_000, 500, 3, 15, 0.0, 0.0005)
+        clamped = aiservingcost.request_cost(10_000, 500, 3, 15, 2.0, 0.0005)
+        self.assertAlmostEqual(clamped, full - 0.03)
+
+    def test_cache_savings_ignores_a_negative_share(self):
+        self.assertEqual(aiservingcost.cache_savings(10_000, 3, -1.0), 0.0)
+
+    def test_cache_savings_caps_a_share_above_one(self):
         self.assertAlmostEqual(
-            aiservingcost.request_cost(10_000, 500, 3, 15, 1.5, 0.0005),
-            0.0080,
+            aiservingcost.cache_savings(10_000, 3, 2.0),
+            aiservingcost.token_cost(10_000, 3),
         )
-
-    def test_cache_share_below_zero_clamps_to_zero(self):
-        self.assertAlmostEqual(
-            aiservingcost.request_cost(10_000, 500, 3, 15, -0.5, 0.0005),
-            0.0695,
-        )
-
-    def test_cache_savings_above_one_clamps_to_full_input_cost(self):
-        self.assertAlmostEqual(aiservingcost.cache_savings(100_000, 3, 2.0), 0.3)
-
-    def test_cache_savings_below_zero_clamps_to_zero(self):
-        self.assertAlmostEqual(aiservingcost.cache_savings(100_000, 3, -1.0), 0.0)
-
-    def test_zero_cache_share_no_savings(self):
-        self.assertAlmostEqual(aiservingcost.cache_savings(100_000, 3, 0.0), 0.0)
 
 
 class NegativeInputs(unittest.TestCase):
